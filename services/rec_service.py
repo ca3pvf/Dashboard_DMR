@@ -393,6 +393,282 @@ def api_send():
     return jsonify({"ok": True})
 
 
+# ---------- escucha en vivo ----------
+# El hotspot (dmr_rec.py) reenvia cada paquete de voz AMBE al instante por 127.0.0.1:5031; aqui se leen por SSH
+# (solo mientras alguien escucha), se decodifican con mbelib y se entregan al navegador como audio PCM por SSE.
+import base64, queue, select, shlex, sys
+from flask import Response
+
+LIVE_PORT = 5031
+REG = 45
+_ORDEN = None
+_RELAY = "python3 -c " + shlex.quote(
+    "import socket, os, select\n"
+    "s = socket.create_connection(('127.0.0.1', %d), 5)\n"
+    "while True:\n"
+    "    r = select.select([s, 0], [], [])[0]\n"
+    "    if 0 in r and not os.read(0, 4096):\n"
+    "        break\n"
+    "    if s in r:\n"
+    "        d = s.recv(4096)\n"
+    "        if not d:\n"
+    "            break\n"
+    "        os.write(1, d)\n" % LIVE_PORT)
+
+
+def _mejor_orden(lib, rafagas):
+    mejor = None
+    for oa in (0, 1):
+        for ob in (0, 1):
+            e = decodificar(lib, rafagas, oa, ob)[1]
+            if mejor is None or e < mejor[0]:
+                mejor = (e, oa, ob)
+    return mejor[1], mejor[2]
+
+
+def _orden_vivo(lib):
+    """Orden de bits que usa tu hotspot, calculado con las grabaciones recientes (si no hay, se detecta por transmision)."""
+    global _ORDEN
+    if _ORDEN:
+        return _ORDEN
+    try:
+        fs = sorted((f for f in os.listdir(AMBE) if RE_F.match(f) and int(RE_F.match(f).group(5)) >= 40), reverse=True)[:3]
+    except OSError:
+        fs = []
+    if not fs:
+        return None
+    acum = {}
+    for f in fs:
+        with open(os.path.join(AMBE, f), "rb") as fh:
+            datos = fh.read()
+        raf = [datos[i:i + 33] for i in range(0, len(datos) - 32, 33)][:40]
+        for oa in (0, 1):
+            for ob in (0, 1):
+                acum[(oa, ob)] = acum.get((oa, ob), 0) + decodificar(lib, raf, oa, ob)[1]
+    _ORDEN = min(acum, key=acum.get)
+    return _ORDEN
+
+
+class _Flujo:
+    def __init__(self, key, slot, src, dst):
+        self.key, self.slot, self.src, self.dst = key, slot, src, dst
+        self.ult, self.dec, self.orden, self.buf, self.pico = time.time(), None, None, [], 0.0
+
+    def _iniciar(self, lib, orden):
+        self.orden, self.dec = orden, Decodificador(lib)
+
+    def _pcm(self, datos):
+        oa, ob = self.orden
+        pcm = array.array("h")
+        for f in tramas(datos):
+            pcm.extend(self.dec.trama(filas(f, oa, ob))[0])
+        self.pico = max(max((abs(x) for x in pcm), default=0), self.pico * 0.995, 1500.0)
+        g = min(12.0, 26000.0 / self.pico)
+        out = array.array("h", (int(max(-32768, min(32767, x * g))) for x in pcm))
+        if sys.byteorder == "big":
+            out.byteswap()
+        return out.tobytes()
+
+    def voz(self, lib, datos):
+        """Devuelve la lista de bloques PCM (bytes, 8 kHz mono 16 bit) listos para enviar."""
+        self.ult = time.time()
+        if self.dec is None:
+            orden = _orden_vivo(lib)
+            if orden:
+                self._iniciar(lib, orden)
+            else:                      # sin grabaciones de referencia: se detecta con los primeros 10 paquetes
+                self.buf.append(datos)
+                if len(self.buf) < 10:
+                    return []
+                self._iniciar(lib, _mejor_orden(lib, self.buf))
+                pend, self.buf = self.buf, []
+                return [self._pcm(x) for x in pend]
+        return [self._pcm(datos)]
+
+
+class _Vivo:
+    def __init__(self):
+        self.lock, self.subs, self.parar, self.hilo = threading.Lock(), [], threading.Event(), None
+        self.conectado, self.error = False, ""
+
+    def msg_estado(self):
+        return {"t": "estado", "conectado": self.conectado, "error": self.error, "oyentes": len(self.subs)}
+
+    def _pub(self, m):
+        for q in list(self.subs):
+            try:
+                q.put_nowait(m)
+            except queue.Full:
+                pass
+
+    def _estado(self, conectado, error=""):
+        if (conectado, error) != (self.conectado, self.error):
+            self.conectado, self.error = conectado, error
+            self._pub(self.msg_estado())
+
+    def suscribir(self):
+        q = queue.Queue(300)
+        with self.lock:
+            self.subs.append(q)
+            if self.hilo is None or not self.hilo.is_alive() or self.parar.is_set():
+                self.parar = threading.Event()
+                self.hilo = threading.Thread(target=self._bucle, args=(self.parar,), daemon=True)
+                self.hilo.start()
+        return q
+
+    def desuscribir(self, q):
+        with self.lock:
+            if q in self.subs:
+                self.subs.remove(q)
+            if not self.subs:
+                self.parar.set()
+
+    def _bucle(self, parar):
+        espera = 2
+        while not parar.is_set():
+            try:
+                self._sesion(parar)
+                espera = 2
+            except Exception as e:
+                self._estado(False, str(e)[:200])
+            if parar.wait(espera):
+                break
+            espera = min(espera * 2, 15)
+        self._estado(False, "")
+
+    def _resolver(self, src):
+        resolver([str(src)])
+        c = IDMAP.get(clave_id(str(src)), "")
+        if c:
+            self._pub({"t": "call", "call": c})
+
+    def _sesion(self, parar):
+        lib = cargar_lib()
+        _orden_vivo(lib)
+        u, ip = hotspot()
+        p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=10",
+                              "-o", "ServerAliveCountMax=3", "%s@%s" % (u, ip), _RELAY],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        fd, buf, fl, hola = p.stdout.fileno(), b"", None, False
+        try:
+            while not parar.is_set():
+                r = select.select([fd], [], [], 1.0)[0]
+                if not r:
+                    if fl and time.time() - fl.ult > 3:
+                        self._pub({"t": "fin"})
+                        fl = None
+                    continue
+                d = os.read(fd, 4096)
+                if not d:
+                    break
+                buf += d
+                while len(buf) >= REG:
+                    reg, buf = buf[:REG], buf[REG:]
+                    tipo, slot = reg[:1], reg[1]
+                    src, dst = int.from_bytes(reg[2:5], "big"), int.from_bytes(reg[5:8], "big")
+                    key = (reg[8:12], slot)
+                    if tipo == b"H":
+                        hola = True
+                        self._estado(True, "")
+                    elif tipo == b"V":
+                        if fl is None or (fl.key != key and time.time() - fl.ult > 1.5):
+                            if fl:
+                                self._pub({"t": "fin"})
+                            fl = _Flujo(key, slot, src, dst)
+                            self._pub({"t": "ini", "src": src, "dst": dst, "slot": slot,
+                                       "call": IDMAP.get(clave_id(str(src)), "")})
+                            threading.Thread(target=self._resolver, args=(src,), daemon=True).start()
+                        if fl.key == key:
+                            for pcm in fl.voz(lib, reg[12:45]):
+                                self._pub({"t": "a", "p": base64.b64encode(pcm).decode()})
+                    elif tipo == b"E" and fl and fl.key == key:
+                        self._pub({"t": "fin"})
+                        fl = None
+        finally:
+            if fl:
+                self._pub({"t": "fin"})
+            for fn in (p.stdin.close, p.terminate):
+                try:
+                    fn()
+                except Exception:
+                    pass
+            try:
+                p.wait(3)
+            except Exception:
+                p.kill()
+        if not parar.is_set():
+            err = (p.stderr.read() or b"").decode("utf-8", "replace").strip()
+            ult = (err.splitlines() or [""])[-1][:120]
+            if "refused" in err.lower():
+                raise RuntimeError("el grabador del hotspot no tiene el modo en vivo: actualiza dmr_rec.py en el hotspot")
+            raise RuntimeError(("sin conexión con el hotspot: " + ult) if not hola else "se cortó la conexión con el hotspot, reintentando")
+
+
+VIVO = _Vivo()
+
+
+@app.route("/api/rec/live/stream")
+def api_live_stream():
+    q = VIVO.suscribir()
+
+    def gen():
+        try:
+            yield "retry: 3000\n\n"
+            yield "data: %s\n\n" % json.dumps(VIVO.msg_estado())
+            while True:
+                try:
+                    m = q.get(timeout=10)
+                except queue.Empty:
+                    yield ": ka\n\n"
+                    continue
+                yield "data: %s\n\n" % json.dumps(m)
+        finally:
+            VIVO.desuscribir(q)
+    return Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.route("/api/rec/live/estado")
+def api_live_estado():
+    return jsonify(VIVO.msg_estado())
+
+
+_PAGINA_VIVO = r"""<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Escucha en vivo</title>
+<style>body{font-family:system-ui,sans-serif;background:#0b0f1a;color:#dfe6f5;margin:0;padding:24px;max-width:520px}
+button{font-size:18px;padding:10px 18px;border-radius:8px;border:0;background:#2b6cff;color:#fff;cursor:pointer}button.on{background:#c0392b}
+#info{margin:18px 0;padding:14px;border-radius:10px;background:#141b2e;font-size:20px;min-height:28px}
+.p{color:#8a97b5;font-size:14px}label{display:block;margin:12px 0}</style>
+<h2>🔊 Escucha en vivo (prueba)</h2>
+<button id="b">Escuchar</button> <span id="est" class="p">apagado</span>
+<div id="info">—</div>
+<label>Volumen <input id="v" type="range" min="0" max="1.5" step="0.05" value="1"></label>
+<label>Colchón de audio <select id="j"><option value="0.2">0,2 s (menos retardo)</option><option value="0.35" selected>0,35 s</option><option value="0.6">0,6 s (más estable)</option></select></label>
+<script>
+var ctx=null,gn=null,es=null,t=0,b=document.getElementById('b'),est=document.getElementById('est'),info=document.getElementById('info');
+function pcm(s){var x=atob(s),n=x.length>>1,f=new Float32Array(n);for(var i=0;i<n;i++){var v=x.charCodeAt(2*i)|(x.charCodeAt(2*i+1)<<8);if(v&32768)v-=65536;f[i]=v/32768;}return f;}
+function play(f){var bf=ctx.createBuffer(1,f.length,8000);bf.copyToChannel(f,0);var s=ctx.createBufferSource();s.buffer=bf;s.connect(gn);var n=ctx.currentTime;if(t<n+0.02)t=n+parseFloat(document.getElementById('j').value);s.start(t);t+=bf.duration;}
+document.getElementById('v').oninput=function(){if(gn)gn.gain.value=parseFloat(this.value);};
+b.onclick=function(){
+ if(es){es.close();es=null;b.textContent='Escuchar';b.className='';est.textContent='apagado';info.textContent='—';return;}
+ ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();ctx.resume();
+ gn=gn||ctx.createGain();gn.gain.value=parseFloat(document.getElementById('v').value);gn.connect(ctx.destination);
+ es=new EventSource('/api/rec/live/stream');b.textContent='Detener';b.className='on';est.textContent='conectando…';
+ es.onmessage=function(e){var m=JSON.parse(e.data);
+  if(m.t==='a')play(pcm(m.p));
+  else if(m.t==='ini'){t=0;info.textContent='🔴 '+(m.call||m.src)+'  →  TG '+m.dst+'  (TS'+m.slot+')';}
+  else if(m.t==='call'){info.textContent=info.textContent.replace(/🔴 \S+/,'🔴 '+m.call);}
+  else if(m.t==='fin'){info.textContent='En espera';t=0;}
+  else if(m.t==='estado'){est.textContent=m.error?('⚠ '+m.error):(m.conectado?'conectado al hotspot':'conectando…');if(m.conectado&&!m.error)info.textContent='En espera';}
+ };
+};
+</script></html>"""
+
+
+@app.route("/live")
+def pagina_vivo():
+    return Response(_PAGINA_VIVO, mimetype="text/html")
+
+
 # ---------- instalacion del grabador (hotspot, decodificador, ffmpeg) ----------
 import sys as _sys
 
