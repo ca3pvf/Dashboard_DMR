@@ -612,6 +612,12 @@ return {list:list,render:render,mount:mount,flag:flag}
         <div class="topbar-value amber" id="reloj-utc">--:--:--</div>
         <div class="topbar-sub" id="fecha-utc">--</div>
       </div>
+      <div class="topbar-item" id="clima-pron-box" title="Lo que se pronosticaba 24 h antes para esta hora (Open-Meteo, Previous Runs)">
+        <div class="topbar-label">PRONÓSTICO PREVIO</div>
+        <div class="wx-row"><span class="wx-ico" id="clima-pron-ico"></span><div class="topbar-value" id="clima-pron">--°C</div></div>
+        <div class="topbar-sub" id="clima-pron-desc">--</div>
+        <div class="topbar-sub" id="clima-pron-dia">--</div>
+      </div>
       <div class="topbar-item">
         <div class="topbar-label" id="clima-lugar">CLIMA</div>
         <div class="wx-row"><span class="wx-ico" id="clima-ico"></span><div class="topbar-value" id="clima-actual">--°C</div></div>
@@ -955,9 +961,19 @@ return {list:list,render:render,mount:mount,flag:flag}
       <section class="card" id="radioid" style="--accent:var(--green)">
         <div class="card-head">
           <span class="card-title">RADIOID</span>
+          <button type="button" id="rid-bus-btn" title="Buscar un colega por indicativo o ID RadioID" style="background:var(--panel-alt);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:2px 8px;cursor:pointer;font-size:.75em">⚙ Opciones</button>
           <span class="card-meta" id="rid-estado">Clic en un indicativo</span>
         </div>
         <div class="card-body">
+          <div id="rid-bus" style="display:none;margin-bottom:8px;font-size:0.9em"><!-- RIDBUSCA -->
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              <select id="rid-bus-tipo" style="background:var(--panel-alt);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 6px"><option value="call">Indicativo</option><option value="id">ID RadioID</option></select>
+              <input type="text" id="rid-bus-q" placeholder="Ej: CA3PVF" autocomplete="off" style="flex:1;min-width:90px;background:var(--panel-alt);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px">
+              <button type="button" id="rid-bus-go" style="background:var(--panel-alt);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 10px;cursor:pointer">Buscar</button>
+              <button type="button" id="rid-bus-x" title="Cerrar búsqueda y volver al QSO en vivo" style="background:var(--panel-alt);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;cursor:pointer">✕</button>
+            </div>
+            <div id="rid-bus-msg" style="opacity:.8;margin-top:4px"></div>
+          </div>
           <div id="rid-lcdbox" style="background:linear-gradient(180deg,#1d4f9c,#0f2f66);border-radius:10px;padding:12px 14px;color:#fff;line-height:1.5;margin-bottom:8px">
             <div style="font-weight:700"><span id="rid-id">--</span> &lt;- <span id="rid-call" style="color:#ff9a1f">--</span></div>
             <div style="font-weight:700" id="rid-name">--</div>
@@ -2045,6 +2061,27 @@ async function cargarClima(){
     }
     proyeccion(2, 'clima-2h', 'clima-2h-hora');
     proyeccion(12, 'clima-12h', 'clima-12h-hora');
+
+    /* WXPRON: pronóstico emitido 24 h antes para la hora actual (Previous Runs) */
+    try{
+      const dp = await getJSON(`https://previous-runs-api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}`+
+        `&hourly=temperature_2m_previous_day1,weather_code_previous_day1&timezone=America%2FSantiago&past_days=0&forecast_days=1`);
+      const hh = String(d.current.time).slice(0, 13) + ':00';
+      const i = dp.hourly.time.indexOf(hh);
+      const T = dp.hourly.temperature_2m_previous_day1, C = dp.hourly.weather_code_previous_day1;
+      const vals = T.filter(x => x != null);
+      if(i < 0 || T[i] == null || !vals.length) throw new Error('sin datos');
+      document.getElementById('clima-pron').innerHTML = wxTemp(T[i]);
+      document.getElementById('clima-pron-desc').textContent = String(hh).slice(11, 16) + ' · ' + (CODIGOS[C[i]] || '—');
+      const dif = d.current.temperature_2m - T[i];
+      document.getElementById('clima-pron-dia').textContent = 'Día: ' + Math.round(Math.min.apply(null, vals)) + '° – ' + Math.round(Math.max.apply(null, vals)) + '° · real ' + (dif >= 0 ? '+' : '') + dif.toFixed(1) + '°';
+      const ic = document.getElementById('clima-pron-ico'); if(ic){ ic.innerHTML = wxIcono(C[i], d.current.is_day); ic.title = CODIGOS[C[i]] || ''; }
+    }catch(e){
+      document.getElementById('clima-pron').textContent = '--°C';
+      document.getElementById('clima-pron-desc').textContent = 'Sin datos previos';
+      document.getElementById('clima-pron-dia').textContent = '--';
+      const ic = document.getElementById('clima-pron-ico'); if(ic) ic.innerHTML = '';
+    }
   }catch(e){
     document.getElementById('clima-desc').textContent = 'Error: ' + (e && e.message ? e.message : e);
   }
@@ -5389,6 +5426,7 @@ setView(localStorage.getItem('pcbox-dashboard-view') || 'general');
   }
   function armarOcultar(){
     clearTimeout(ridTimer);
+    if(window.RID_MANUAL) return;
     const seg = parseInt(localStorage.getItem('rid_timeout') ?? '10');
     if(seg > 0) ridTimer = setTimeout(limpiarRadioId, seg * 1000);
   }
@@ -5527,7 +5565,7 @@ setView(localStorage.getItem('pcbox-dashboard-view') || 'general');
         el('rid-last').textContent = '--';
         el('rid-tg').textContent = '--';
         el('rid-estado').textContent = 'No está en RadioID';
-        ridExtras({callsign: q});
+        ridExtras(/^\d+$/.test(q) ? {} : {callsign: q});
         return;
       }
       el('rid-id').textContent = d.id ?? '--';
@@ -5547,13 +5585,43 @@ setView(localStorage.getItem('pcbox-dashboard-view') || 'general');
     }
   }
 
+  /* RIDBUSCA: búsqueda manual por indicativo o ID RadioID */
+  (() => {
+    const bus = el('rid-bus'), btn = el('rid-bus-btn'), tipo = el('rid-bus-tipo'), inp = el('rid-bus-q'), msg = el('rid-bus-msg');
+    if(!bus || !btn) return;
+    const ph = () => { inp.placeholder = tipo.value === 'id' ? 'Ej: 7302665' : 'Ej: CA3PVF'; inp.inputMode = tipo.value === 'id' ? 'numeric' : 'text'; };
+    function cerrar(){
+      window.RID_MANUAL = false; bus.style.display = 'none'; msg.textContent = ''; inp.value = '';
+      autoLast = null; limpiarRadioId();
+    }
+    async function buscar(){
+      let q = inp.value.trim().toUpperCase();
+      if(tipo.value === 'id'){
+        q = q.replace(/\D/g, '');
+        if(!q || q.length > 9){ msg.textContent = 'El ID RadioID es numérico (hasta 9 dígitos).'; return; }
+      }else{
+        q = q.split('/')[0];
+        if(!/^[A-Z0-9]{3,10}$/.test(q) || /^\d+$/.test(q)){ msg.textContent = 'Indicativo inválido (letras y números, 3 a 10 caracteres).'; return; }
+      }
+      window.RID_MANUAL = true; clearTimeout(ridTimer);
+      msg.textContent = 'Modo búsqueda: la ficha no se oculta ni sigue el QSO activo. ✕ para volver.';
+      await cargarRadioId(q);
+      if(tipo.value === 'id' && el('rid-estado').textContent === 'No está en RadioID'){ el('rid-id').textContent = q; el('rid-call').textContent = '--'; }
+    }
+    btn.addEventListener('click', () => { if(bus.style.display === 'none'){ bus.style.display = ''; ph(); inp.focus(); } else cerrar(); });
+    tipo.addEventListener('change', () => { ph(); inp.value = ''; inp.focus(); });
+    el('rid-bus-go').addEventListener('click', buscar);
+    el('rid-bus-x').addEventListener('click', cerrar);
+    inp.addEventListener('keydown', e => { if(e.key === 'Enter') buscar(); });
+  })();
+
   el('lh-body').addEventListener('click', e => {
     const td = e.target.closest('td.lh-call');
     if(td && td.textContent.trim()) cargarRadioId(td.textContent.trim());
   });
 
   async function seguirQso(){
-    if(!el('rid-auto').checked) return;
+    if(!el('rid-auto').checked || window.RID_MANUAL) return;
     try{
       const a = (window.QSO_ACTIVOS || [])[0];
       if(a && a.callsign && a.callsign !== autoLast){ autoLast = a.callsign; cargarRadioId(a.callsign); }
@@ -5810,8 +5878,15 @@ function hsnxCfgPrev(){
     pan.innerHTML = '<div class="nx-opt-tit">Skin de la pantalla</div>' + L.map(function(x){
       return '<label style="display:block;margin:4px 0;cursor:pointer"><input type="radio" name="nx-opt-skin" value="' + x.id + '"' +
         (x.id === hsnxSkin ? ' checked' : '') + '> ' + x.name + '</label>';
-    }).join('');
+    }).join('') + '<div style="margin-top:8px;border-top:1px solid currentColor;padding-top:6px"><div class="nx-opt-tit">Retardo de audio en vivo (🔊): <span id="nx-jit-v"></span> s</div><input type="range" id="nx-jit" min="0.1" max="1.5" step="0.05" style="width:100%"><div style="font-size:11px;opacity:.75">Menos = más en tiempo real, pero puede cortarse. Más = más estable. Rige desde la próxima transmisión.</div></div>';
+    (function(){
+      var s = pan.querySelector('#nx-jit'), l = pan.querySelector('#nx-jit-v');
+      var v = parseFloat(localStorage.getItem('pcbox-hs-jit')); if(!(v >= 0.1 && v <= 1.5)) v = 0.35;
+      s.value = v; l.textContent = v.toFixed(2);
+      s.oninput = function(){ l.textContent = parseFloat(s.value).toFixed(2); };
+    })();
     pan.onchange = function(ev){
+      if(ev.target.id === 'nx-jit'){ if(window.hsJitSet) window.hsJitSet(parseFloat(ev.target.value)); return; }
       var v = ev.target.value; if(!v) return;
       hsnxSkin = v; localStorage.setItem('pcbox-hs-skin', v);
       hsnxCfgPrev(); hsnxPintar();
@@ -5838,7 +5913,8 @@ function hsnxCfgPrev(){
   document.head.appendChild(st);
   var btn = document.getElementById('nx-live-btn');
   if(!btn) return;
-  var ctx = null, gn = null, es = null, t = 0, JIT = 0.35;
+  var ctx = null, gn = null, es = null, t = 0, JIT = (function(){ var v = parseFloat(localStorage.getItem('pcbox-hs-jit')); return v >= 0.1 && v <= 1.5 ? v : 0.35; })();
+  window.hsJitSet = function(v){ if(v >= 0.1 && v <= 1.5){ JIT = v; try{ localStorage.setItem('pcbox-hs-jit', v); }catch(e){} } };
   var TIP = 'Escuchar en vivo la transmisión activa';
   function estado(cls, tip, txt){ btn.className = 'nx-live-btn' + (cls ? ' ' + cls : ''); btn.title = tip; btn.textContent = txt || '🔊'; }
   function pcm(s){
