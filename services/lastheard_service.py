@@ -303,6 +303,12 @@ def ranking():
     except ValueError:
         limite = 10
     hs = slot_param("hs", "all")
+    # filtro opcional por TG (?tgs=730,730911): el historial guarda los grupos como "TG 730"
+    tgs = sorted({int(x) for x in re.split(r"[,\s]+", request.args.get("tgs", ""))
+                  if x.isdigit() and len(x) <= 10})[:20]
+    objetivos = []
+    for n in tgs:
+        objetivos.append("TG %d" % n)
     hasta = "9999-12-31 23:59:59"
     if period == "custom":
         rg = rango_custom(request.args.get("from", ""), request.args.get("to", ""))
@@ -314,10 +320,11 @@ def ranking():
     else:
         desde = desde_utc(period)
     filtro_hs = "" if hs == "all" else " AND hs = ?"
-    args = [desde, hasta, minimo] + ([] if hs == "all" else [hs])
+    filtro_tg = (" AND target IN (%s)" % ",".join("?" * len(objetivos))) if objetivos else ""
+    args = [desde, hasta, minimo] + ([] if hs == "all" else [hs]) + objetivos
     # una misma transmisión escuchada por varios hotspots cuenta una sola vez
     base = ("SELECT callsign, MAX(name) AS name, MAX(country) AS country, time_utc, target, mode, "
-            "MAX(duration) AS duration FROM tx WHERE time_utc >= ? AND time_utc < ? AND duration >= ?" + filtro_hs +
+            "MAX(duration) AS duration FROM tx WHERE time_utc >= ? AND time_utc < ? AND duration >= ?" + filtro_hs + filtro_tg +
             " GROUP BY callsign, time_utc, target, mode")
     con = sqlite3.connect(DB_PATH, timeout=10)
     try:
@@ -333,12 +340,51 @@ def ranking():
     finally:
         con.close()
     return jsonify({
-        "period": period, "by": by, "min": minimo, "hs": hs,
+        "period": period, "by": by, "min": minimo, "hs": hs, "tgs": tgs,
         "desde_utc": desde, "hasta_utc": None if hasta.startswith("9999") else hasta,
         "primer_registro": primero, "total": total,
         "ranking": [{"callsign": r[0], "name": r[1], "country": r[2],
                      "ptt": r[3], "segundos": r[4]} for r in rows],
     })
+
+
+@app.route("/api/ranking/tgs")
+def ranking_tgs():
+    """TG con actividad en el periodo (mismos filtros de fecha, hotspot y duracion que el ranking)."""
+    period = request.args.get("period", "day")
+    if period not in ("day", "week", "month", "year", "custom"):
+        period = "day"
+    try:
+        minimo = max(0.0, float(request.args.get("min", "0")))
+    except ValueError:
+        minimo = 0.0
+    hs = slot_param("hs", "all")
+    hasta = "9999-12-31 23:59:59"
+    if period == "custom":
+        rg = rango_custom(request.args.get("from", ""), request.args.get("to", ""))
+        if rg:
+            desde, hasta = rg
+        else:
+            desde = desde_utc("day")
+    else:
+        desde = desde_utc(period)
+    filtro_hs = "" if hs == "all" else " AND hs = ?"
+    args = [desde, hasta, minimo] + ([] if hs == "all" else [hs])
+    con = sqlite3.connect(DB_PATH, timeout=10)
+    try:
+        rows = con.execute(
+            "SELECT target, COUNT(*) FROM (SELECT target FROM tx WHERE time_utc >= ? AND time_utc < ? "
+            "AND duration >= ?" + filtro_hs + " GROUP BY callsign, time_utc, target, mode) GROUP BY target",
+            args).fetchall()
+    finally:
+        con.close()
+    cuenta = {}
+    for objetivo, n in rows:
+        m = re.fullmatch(r"TG\s*(\d{1,10})", (objetivo or "").strip())
+        if m:
+            cuenta[int(m.group(1))] = cuenta.get(int(m.group(1)), 0) + n
+    lista = sorted(cuenta.items(), key=lambda kv: -kv[1])[:200]
+    return jsonify({"period": period, "tgs": [{"tg": k, "n": v} for k, v in lista]})
 
 
 if __name__ == "__main__":
