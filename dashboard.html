@@ -1360,6 +1360,14 @@ return {list:list,render:render,mount:mount,flag:flag}
                   <div class="cfg-wx-cell"><div class="cfg-wx-label" id="sys-wx-h2-label">+6 h</div><div class="cfg-wx-val" id="sys-wx-h2-val">--°C</div></div>
                 </div>
               </div>
+              <div class="cfg-box" id="sis-rei-box" style="grid-column:1 / -1;display:none;">
+                <div class="cfg-box-title">Reinicio</div>
+                <div class="cfg-subtext" style="margin-bottom:10px;">Reiniciar los servicios corta los datos unos segundos y la página se reconecta sola. Reiniciar pcbox desconecta el dashboard, el VNC y el SSH por unos 2 minutos.</div>
+                <div class="qsl-field-row">
+                  <button type="button" class="qsl-btn" id="sis-rei-srv">⟳ Reiniciar servicios del dashboard</button>
+                  <button type="button" class="qsl-btn danger" id="sis-rei-pc">⏻ Reiniciar pcbox</button>
+                </div>
+              </div>
             </div>
           </div>
           <div class="cfg-panel" id="cfg-panel-aprs">
@@ -2342,6 +2350,36 @@ async function vncCargar(){
     vncBusy = false; vncPintar();
   });
   vncPintar();
+})();
+
+/* ---------- BOTONES DE REINICIO (Sistema pcbox) ---------- */
+(function(){
+  const EP_REI = 'http://' + location.hostname + ':5010/api/system/reiniciar';
+  const bs = document.getElementById('sis-rei-srv'), bp = document.getElementById('sis-rei-pc');
+  if(!bs || !bp) return;
+  [bs, bp].forEach(b => ['mousedown', 'pointerdown', 'touchstart'].forEach(ev => b.addEventListener(ev, e => e.stopPropagation())));
+  getJSON(EP_REI).then(d => { if(d && d.soportado){ const cx = document.getElementById('sis-rei-box'); if(cx) cx.style.display = ''; } }).catch(() => {});
+  async function pedir(que, btn, aviso){
+    const txt = btn.textContent; btn.disabled = true; btn.textContent = '…';
+    try{
+      const r = await fetch(EP_REI, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({que})});
+      const d = await r.json().catch(() => ({}));
+      if(!r.ok) alert('No se pudo reiniciar: ' + (d.error || ('HTTP ' + r.status)));
+      else alert(aviso);
+    }catch(e){
+      alert('No hubo respuesta del servicio de sistema. Si ya estaba reiniciando, espera unos segundos y recarga la página.');
+    }
+    btn.disabled = false; btn.textContent = txt;
+  }
+  bs.addEventListener('click', () => {
+    if(confirm('¿Reiniciar los servicios del dashboard?\nLos datos se cortarán unos segundos y la página se reconectará sola.'))
+      pedir('servicios', bs, 'Reiniciando servicios. En unos segundos los datos vuelven solos.');
+  });
+  bp.addEventListener('click', () => {
+    if(confirm('¿Reiniciar pcbox?\nSe perderá la conexión (dashboard, VNC y SSH) por unos 2 minutos.') &&
+       confirm('ÚLTIMA CONFIRMACIÓN: se reiniciará todo el equipo ahora. ¿Continuar?'))
+      pedir('pcbox', bp, 'pcbox se está reiniciando. Vuelve en unos 2 minutos y recarga la página.');
+  });
 })();
 
 /* ---------- SISTEMA ---------- */

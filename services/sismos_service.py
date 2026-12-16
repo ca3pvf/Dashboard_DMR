@@ -243,8 +243,8 @@ if(isNaN(lat)||isNaN(lon)){
     var pts=['N','NE','E','SE','S','SO','O','NO'];
     var dk=dist(hlat,hlon,lat,lon), rb=rumbo(hlat,hlon,lat,lon);
     fila('Distancia:',Math.round(dk)+' km · rumbo '+Math.round(rb)+'° '+pts[Math.round(rb/45)%8]);
-    L.circleMarker([hlat,hlon],{radius:6,color:'#7df9ff'}).addTo(map).bindTooltip('Mi estación');
-    L.polyline([[hlat,hlon],[lat,lon]],{color:'#7df9ff',weight:1.5,dashArray:'6 6'}).addTo(map);
+    L.circleMarker([hlat,hlon],{radius:6,color:'#e6007e',fillColor:'#e6007e',fillOpacity:.9}).addTo(map).bindTooltip('Mi estación');
+    L.polyline([[hlat,hlon],[lat,lon]],{color:'#e6007e',weight:3,dashArray:'8 6'}).addTo(map);
     b.extend([hlat,hlon]);
     map.fitBounds(b.pad(0.4),{maxZoom:8});
   }else{ map.setView([lat,lon],7); }

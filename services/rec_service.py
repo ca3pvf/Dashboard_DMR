@@ -14,6 +14,7 @@ BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.expanduser("~")
 LOCAL = os.environ.get("REC_DIR", os.path.join(HOME, "dmr_rec"))
 AMBE, WAV, MP3 = (os.path.join(LOCAL, d) for d in ("ambe", "wav", "mp3"))
+ZIPD = os.path.join(LOCAL, "zip")
 FAVS, BORR, IDS = (os.path.join(LOCAL, n) for n in ("favs.json", "borrados.json", "ids.json"))
 REMOTO = "/tmp/dmr_rec"
 SYNC_S, PURGA_DIAS, WAV_DIAS, MAX_MAIL = 120, 60, 3, 12 * 1024 * 1024
@@ -21,7 +22,7 @@ RE_F = re.compile(r"^(\d{8}T\d{6}Z)_(\d+)_(\d+)_ts([12])_(\d+)\.ambe$")
 RE_MAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 LOCK = threading.Lock()
 app = Flask(__name__)
-for _d in (AMBE, WAV, MP3):
+for _d in (AMBE, WAV, MP3, ZIPD):
     os.makedirs(_d, exist_ok=True)
 
 
@@ -113,12 +114,46 @@ def purgar():
             os.remove(p)
 
 
+def respaldar_meses():
+    """Un .zip por mes (solo .ambe) en ZIPD, para los meses hasta (actual - 2). No borra nada."""
+    try:
+        import zipfile
+        n = datetime.now(timezone.utc)
+        y, m = n.year, n.month - 2
+        if m < 1:
+            m, y = m + 12, y - 1
+        limite = "%04d%02d" % (y, m)
+        meses = {}
+        for f in os.listdir(AMBE):
+            mm = RE_F.match(f)
+            if mm and mm.group(1)[:6] <= limite:
+                meses.setdefault(mm.group(1)[:6], []).append(f)
+        for mes, archivos in sorted(meses.items()):
+            destino = os.path.join(ZIPD, "%s-%s.zip" % (mes[:4], mes[4:]))
+            if os.path.exists(destino):
+                continue
+            tmp = destino + ".tmp"
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+                for f in sorted(archivos):
+                    z.write(os.path.join(AMBE, f), f)
+            with zipfile.ZipFile(tmp) as z:
+                if z.testzip() is not None:
+                    os.remove(tmp)
+                    print("rec: respaldo %s fallo la verificacion" % mes, flush=True)
+                    continue
+            os.replace(tmp, destino)
+            print("rec: respaldo mensual %s (%d grabaciones)" % (destino, len(archivos)), flush=True)
+    except Exception as e:
+        print("rec: respaldo mensual fallo: %s" % e, flush=True)
+
+
 def bucle():
     time.sleep(10)
     while True:
         try:
             sincronizar()
             purgar()
+            respaldar_meses()
         except Exception as e:
             print("rec: sincronizacion fallo: %s" % e, flush=True)
         time.sleep(SYNC_S)

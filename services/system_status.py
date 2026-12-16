@@ -139,6 +139,34 @@ def api_vnc():
     return jsonify({"soportado": True, "activo": estado == "active", "estado": estado})
 
 
+# ---------- Reiniciar servicios del dashboard / pcbox desde el dashboard ----------
+REINICIAR = "/usr/local/sbin/pcbox-reiniciar.sh"
+
+
+@app.route("/api/system/reiniciar", methods=["GET", "POST", "OPTIONS"])
+def api_reiniciar():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    soportado = bool(SYSTEMCTL) and os.path.exists(REINICIAR)
+    if request.method == "GET":
+        return jsonify({"soportado": soportado})
+    if not soportado:
+        return jsonify({"soportado": False, "error": "no disponible en este equipo"}), 404
+    origen = request.headers.get("Origin", "")
+    if origen and urlparse(origen).hostname != urlparse("//" + request.host).hostname:
+        return jsonify({"error": "origen no permitido"}), 403
+    que = (request.get_json(silent=True) or {}).get("que")
+    if que not in ("servicios", "pcbox"):
+        return jsonify({"error": "opción inválida"}), 400
+    try:
+        r = subprocess.run(["sudo", "-n", REINICIAR, que], capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            return jsonify({"error": (r.stderr or r.stdout or "falló").strip()[:200]}), 500
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    return jsonify({"soportado": True, "ok": True, "que": que})
+
+
 if __name__ == "__main__":
     threading.Thread(target=muestrear, daemon=True).start()
     app.run(host="0.0.0.0", port=5010)

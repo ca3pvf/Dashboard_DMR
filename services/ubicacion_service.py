@@ -343,7 +343,7 @@ function fila(t,v,color){
   info.appendChild(d);
 }
 function miEstacion(){
-  if(home) L.circleMarker([lat,lon],{radius:6,color:'#7df9ff'}).addTo(map).bindTooltip('Mi estación');
+  if(home) L.circleMarker([lat,lon],{radius:6,color:'#e6007e',fillColor:'#e6007e',fillOpacity:.9}).addTo(map).bindTooltip('Mi estación');
 }
 var url='/api/ubicacion/buscar?call='+encodeURIComponent(call)+(home?'&lat='+lat+'&lon='+lon:'');
 fetch(url).then(function(r){return r.json();}).then(function(d){
@@ -369,7 +369,7 @@ fetch(url).then(function(r){return r.json();}).then(function(d){
   var b=L.latLngBounds([[d.lat,d.lon]]);
   if(home){
     miEstacion();
-    L.polyline([[lat,lon],[d.lat,d.lon]],{color:'#7df9ff',weight:1.5,dashArray:'6 6'}).addTo(map);
+    L.polyline([[lat,lon],[d.lat,d.lon]],{color:'#e6007e',weight:3,dashArray:'8 6'}).addTo(map);
     b.extend([lat,lon]);
   }
   map.fitBounds(b.pad(0.6),{maxZoom:9});
